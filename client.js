@@ -29,7 +29,8 @@ window.__ModuleLoader__.load({
         choose: '裁决', preferWeb: '以 Web 为准', preferDesktop: '以 Desktop 为准', replan: '按裁决重新生成计划',
         success: '同步完成', pending: '任务已排队，等待对端上线/处理', blocked: '对端离线，未做任何更改；等对端上线后重新应用计划', peerOffline: '对端离线', failed: '同步失败', rolledBack: '已回滚', needsRepair: '需要人工修复', partial: '批次未完成',
         jobs: '最近任务', noJobs: '暂无任务', backupHint: '每个任务执行前会在共享目录 backups/ 下保存本地 profile 清单备份；失败自动反向回滚。',
-        peerMissing: '请先在另一侧 DSH 的插件页安装同版本 dsh-profile-bridge，再回来同步。',
+        peerMissing: '对端尚未配对。可一键把同版本桥接插件自动安装到对端 profile；若对端应用正在运行，安装后需重启一次。',
+        bootstrap: '自动安装到对端', bootstrapping: '正在安装到对端…', bootstrapDone: '已自动安装到对端 profile；请重启对端应用完成配对。',
         versionMismatch: '两侧同步插件版本不一致，请先在两侧分别升级到同版本。',
         loadError: '无法读取状态', autoRefresh: '页面打开期间每 2.5 秒刷新状态',
       },
@@ -51,7 +52,8 @@ window.__ModuleLoader__.load({
         choose: 'Resolve', preferWeb: 'Prefer Web', preferDesktop: 'Prefer Desktop', replan: 'Re-plan with resolutions',
         success: 'Sync succeeded', pending: 'Queued; waiting for the peer to come online or finish', blocked: 'Peer is offline; nothing changed. Apply the plan again once it is online.', peerOffline: 'Peer offline', failed: 'Sync failed', rolledBack: 'rolled back', needsRepair: 'needs manual repair', partial: 'Batch incomplete',
         jobs: 'Recent jobs', noJobs: 'No jobs yet', backupHint: 'Before each job, local profile manifests are copied under backups/ in the shared directory; failures roll back inverse operations automatically.',
-        peerMissing: 'Install the same dsh-profile-bridge version from the Plugins page in the other DSH app first.',
+        peerMissing: 'The peer is not paired yet. Auto-install this bridge version into the peer profile with one click; if that app is already running, restart it once afterward.',
+        bootstrap: 'Auto-install on peer', bootstrapping: 'Installing on peer…', bootstrapDone: 'Installed into the peer profile; restart that app once to finish pairing.',
         versionMismatch: 'The bridge versions differ. Update both sides to the same version first.',
         loadError: 'Cannot read status', autoRefresh: 'Status refreshes every 2.5 s while this page is open',
       },
@@ -206,6 +208,12 @@ window.__ModuleLoader__.load({
         void refresh();
       }), [run, t, refresh]);
 
+      const bootstrapPeer = useCallback(() => run('bootstrap', async () => {
+        const result = await api('bootstrap', { method: 'POST', body: {} });
+        setMessage({ kind: result.changed || result.materialized ? 'ok' : '', text: result.message || t.bootstrapDone });
+        await refresh();
+      }), [run, t, refresh]);
+
       const togglePolicy = useCallback((key) => run('policy', async () => {
         const current = status?.policy?.[key] === true;
         await api('policy', { method: 'POST', body: { patch: { [key]: !current } } });
@@ -259,7 +267,12 @@ window.__ModuleLoader__.load({
             ),
             h('span', { className: 'dpb-small dpb-muted' }, t.autoRefresh),
           ),
-          !peer ? h('div', { className: 'dpb-msg' }, t.peerMissing) : null,
+          !peer ? h('div', { className: 'dpb-msg' },
+            h('div', null, t.peerMissing),
+            h('div', { className: 'dpb-row', style: { marginTop: 8 } },
+              h('button', { className: 'dpb-btn primary', disabled: Boolean(busy), onClick: bootstrapPeer }, busy === 'bootstrap' ? t.bootstrapping : t.bootstrap),
+            ),
+          ) : null,
           peer && !versionOk ? h('div', { className: 'dpb-msg err' }, t.versionMismatch) : null,
           status.lastError ? h('div', { className: 'dpb-msg err dpb-small' }, `${status.lastError.code}: ${status.lastError.message}`) : null,
         ),

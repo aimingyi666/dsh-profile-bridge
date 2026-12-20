@@ -15,6 +15,7 @@ Bidirectional plugin sync between the official DeepSeek Harness **Web** (`web` p
 - Agent tools `profile_sync_status`, `profile_sync_plan`, `profile_sync_apply`, `profile_sync_rollback`.
 - Read-only CLI `dsh-profile-bridge status|doctor|version [--json]`.
 - Zero runtime dependencies; pure ESM; React supplied by DSH.
+- One-sided auto pairing (`autoBootstrap`, on by default): writes the same bridge package and bundle selection into the other local DSH profile automatically; idempotent once present. Restart the peer app once if it was already running.
 
 Only plugin tuples `{name, version, source, enabled}` are synchronized. Plugin configuration, credentials, sessions, workspaces, caches and plugin data are never copied.
 

@@ -118,6 +118,18 @@ function registerRoutes(ctx, service) {
         } catch (error) { return errorResponse(error); }
       },
     },
+    {
+      path: `${API}/bootstrap`, methods: ['POST'], requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          requireMethod(request, ['POST']);
+          await readJsonRequest(request);
+          const result = await service.bootstrapPeer();
+          service.bootstrapResult = result;
+          return jsonResponse(result);
+        } catch (error) { return errorResponse(error); }
+      },
+    },
   ];
   ctx.effect(() => {
     const disposers = [];
@@ -166,6 +178,7 @@ function registerTools(ctx, service) {
         return JSON.stringify({
           ok: true, localProfile: status.localProfile, peerProfile: status.peerProfile, peerOnline: status.peerOnline, peer: status.peer,
           policy: status.policy, latestPlan: status.latestPlan ? summarizePlan(status.latestPlan) : null,
+          bootstrap: status.bootstrap ?? null,
           coordinator: status.coordinator ? { coordId: status.coordinator.coordId, status: status.coordinator.status, error: status.coordinator.error ?? null, items: status.coordinator.items } : null,
           jobs: status.jobs, lastError: status.lastError,
         }, null, 2);
@@ -216,6 +229,16 @@ function registerTools(ctx, service) {
       async execute(args) {
         const coordinator = await service.rollbackLast({ waitMs: Number.isFinite(args.waitMs) ? Math.min(120000, Math.max(0, args.waitMs)) : service.applyWaitMs });
         return JSON.stringify({ ok: coordinator.status === 'succeeded' || coordinator.status === 'pending', coordinator }, null, 2);
+      },
+    }),
+    makeTool({
+      name: 'profile_sync_bootstrap',
+      description: 'Automatically install the same dsh-profile-bridge package into the other local DSH profile (Web ↔ Desktop) when it is missing. Writes only the bridge package and its bundle selection into the peer profile; the peer app may need one restart to start its heartbeat.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      async execute() {
+        const result = await service.bootstrapPeer();
+        service.bootstrapResult = result;
+        return JSON.stringify(result, null, 2);
       },
     }),
   ];

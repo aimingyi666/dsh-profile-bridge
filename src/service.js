@@ -6,10 +6,11 @@
  * immutable request/result files under $DSH_HOME/plugin-sync.
  */
 
-import { mkdir, readdir, readFile, writeFile, rename, rm, stat, copyFile, open } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile, rename, rm, stat, copyFile, cp, symlink } from 'node:fs/promises';
 import { dirname, join, basename, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import {
   SCHEMA_VERSION, SELF_PACKAGE, PROFILES, LIMITS, DEFAULT_POLICY,
   nowIso, canonicalJson, sha256Hex, shortHash, normalizePolicy, validatePolicyPatch,
@@ -19,6 +20,7 @@ import {
 } from './core.js';
 
 export const APP_VERSION = '0.1.0';
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export class BridgeError extends Error {
   constructor(code, message, details = undefined) {
@@ -158,6 +160,17 @@ function publicPolicy(policy) {
   return normalizePolicy(policy);
 }
 
+/** Desktop's Electron host passes its profile directory in argv and may not export DSH_PROFILE*. */
+export function detectProfileDir(argv = process.argv) {
+  for (const raw of Array.isArray(argv) ? argv : []) {
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim().replace(/^"|"$/g, '');
+    const match = /(?:^|[\\/])profiles[\\/](web|desktop)[\\/]?$/i.exec(value);
+    if (match) return { profileName: match[1].toLowerCase(), profileDir: value };
+  }
+  return null;
+}
+
 export class ProfileBridgeService {
   constructor(options = {}) {
     if (!options.manager) throw new BridgeError('NO_PLUGIN_MANAGER', 'The official pluginManager service is required');
@@ -166,11 +179,15 @@ export class ProfileBridgeService {
     this.clock = options.clock ?? Date.now;
     this.sleep = options.sleep ?? sleep;
     this.logger = options.logger ?? console;
-    this.homeDir = options.homeDir ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
     const envDir = process.env.DSH_PROFILE_DIR;
     const envProfile = process.env.DSH_PROFILE;
-    this.profileDir = resolve(options.profileDir ?? this.config.profileDir ?? envDir ?? join(this.homeDir, 'profiles', envProfile ?? 'web'));
-    this.profileName = options.profileName ?? this.config.profileName ?? (envDir ? basename(envDir) : envProfile) ?? basename(this.profileDir);
+    const argvInfo = options.argv !== undefined || options.disableArgvDetection === true ? detectProfileDir(options.argv ?? []) : detectProfileDir(process.argv);
+    const explicitDir = options.profileDir ?? this.config.profileDir;
+    const chosenDir = explicitDir ?? argvInfo?.profileDir ?? envDir ?? null;
+    const derivedHome = chosenDir ? dirname(dirname(resolve(chosenDir))) : join(homedir(), '.dsh');
+    this.homeDir = resolve(options.homeDir ?? this.config.homeDir ?? process.env.DSH_HOME ?? derivedHome);
+    this.profileDir = resolve(chosenDir ?? join(this.homeDir, 'profiles', options.profileName ?? this.config.profileName ?? envProfile ?? 'web'));
+    this.profileName = options.profileName ?? this.config.profileName ?? argvInfo?.profileName ?? (envDir ? basename(envDir) : envProfile) ?? basename(this.profileDir);
     if (!PROFILES.includes(this.profileName)) throw new BridgeError('UNSUPPORTED_PROFILE', `dsh-profile-bridge supports web and desktop profiles, got ${this.profileName}`);
     this.peerProfile = options.peerProfile ?? this.config.peerProfile ?? (this.profileName === 'web' ? 'desktop' : 'web');
     this.rootDir = resolve(options.rootDir ?? this.config.rootDir ?? join(this.homeDir, 'plugin-sync'));
@@ -182,11 +199,15 @@ export class ProfileBridgeService {
     this.leaseTtlMs = Math.max(3000, Number(options.leaseTtlMs ?? this.config.leaseTtlMs ?? 10000));
     this.workerEnabled = options.workerEnabled ?? this.config.workerEnabled ?? true;
     this.autoWorker = options.autoWorker ?? this.config.autoWorker ?? true;
+    this.autoBootstrap = options.autoBootstrap ?? this.config.autoBootstrap ?? true;
     this.timer = null;
     this.tickBusy = false;
     this.processing = new Set();
     this.started = false;
     this.lastError = null;
+    this.bootstrapEveryMs = Math.max(5000, Number(options.bootstrapEveryMs ?? this.config.bootstrapEveryMs ?? 30000));
+    this.lastBootstrapAttempt = 0;
+    this.bootstrapResult = null;
   }
 
   file(...parts) { return join(this.rootDir, ...parts); }
@@ -237,6 +258,67 @@ export class ProfileBridgeService {
     } finally {
       await releaseLock(lockFile, owner);
     }
+  }
+
+  /**
+   * One-sided bootstrap: materialize this exact bridge package into the peer
+   * profile and select its bundle. Only the bridge itself is written here; all
+   * later plugin operations still go through each side's official manager.
+   * The peer app may need a restart before it loads the newly added package.
+   */
+  async bootstrapPeer() {
+    await this.init();
+    const peer = this.peerProfile;
+    if (!PROFILES.includes(peer) || peer === this.profileName) throw new BridgeError('INVALID_PEER', 'Peer profile is invalid');
+    const profilesRoot = dirname(this.profileDir);
+    const peerDir = join(profilesRoot, peer);
+    const peerPkgPath = join(peerDir, 'package.json');
+    if (!(await pathExists(peerPkgPath))) throw new BridgeError('PEER_PROFILE_NOT_FOUND', `The ${peer} profile does not exist yet. Launch the ${peer} app once, then retry.`);
+    let pkg;
+    try { pkg = JSON.parse(await readFile(peerPkgPath, 'utf8')); } catch { throw new BridgeError('PEER_MANIFEST_INVALID', `Cannot parse ${peer} profile package.json`); }
+    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) throw new BridgeError('PEER_MANIFEST_INVALID', `Invalid ${peer} profile package.json`);
+    const localPkg = await readJson(join(this.profileDir, 'package.json'), null, LIMITS.maxStateBytes).catch(() => null);
+    const sourceSpec = typeof localPkg?.dependencies?.[SELF_PACKAGE] === 'string' ? localPkg.dependencies[SELF_PACKAGE] : APP_VERSION;
+    const dependencies = pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {};
+    const dsh = pkg.dsh && typeof pkg.dsh === 'object' ? pkg.dsh : {};
+    const profile = dsh.profile && typeof dsh.profile === 'object' ? dsh.profile : {};
+    const bundles = Array.isArray(profile.bundles) ? profile.bundles : [];
+    let changed = false;
+    if (typeof dependencies[SELF_PACKAGE] !== 'string') { dependencies[SELF_PACKAGE] = sourceSpec; changed = true; }
+    if (!bundles.includes(SELF_PACKAGE)) { bundles.push(SELF_PACKAGE); changed = true; }
+    pkg.dependencies = dependencies;
+    dsh.profile = { ...profile, bundles };
+    pkg.dsh = dsh;
+    const targetDir = join(peerDir, 'node_modules', SELF_PACKAGE);
+    const targetEntry = join(targetDir, 'index.js');
+    let materialized = false;
+    let backupId = null;
+    if (changed) {
+      backupId = `bootstrap-${this.clock()}-${peer}`;
+      const backupDir = this.file('backups', backupId, peer);
+      await mkdir(backupDir, { recursive: true });
+      await copyFile(peerPkgPath, join(backupDir, 'package.json'));
+    }
+    if (!(await pathExists(targetEntry))) {
+      await mkdir(dirname(targetDir), { recursive: true });
+      const local = /^(?:link:|file:)(.+)$/i.exec(sourceSpec);
+      if (local) {
+        const sourceDir = resolve(local[1]);
+        if (!(await pathExists(join(sourceDir, 'index.js')))) throw new BridgeError('BOOTSTRAP_SOURCE_MISSING', `Local bridge source is missing: ${sourceDir}`);
+        await symlink(sourceDir, targetDir, process.platform === 'win32' ? 'junction' : 'dir');
+      } else {
+        if (!(await pathExists(join(PACKAGE_ROOT, 'index.js')))) throw new BridgeError('BOOTSTRAP_SOURCE_MISSING', 'Installed bridge package files are missing');
+        await cp(PACKAGE_ROOT, targetDir, { recursive: true, force: false, errorOnExist: false, dereference: true, filter: (src) => !/(?:^|[\\/])(?:node_modules|\.git|test)(?:[\\/]|$)/.test(src.slice(PACKAGE_ROOT.length)) });
+      }
+      materialized = true;
+    }
+    if (changed) await atomicWriteJson(peerPkgPath, pkg);
+    return {
+      ok: true, peerProfile: peer, changed, alreadyInstalled: !changed && !materialized,
+      materialized, dependencySpec: sourceSpec, backupId,
+      restartRequired: true,
+      message: changed || materialized ? `${SELF_PACKAGE}@${APP_VERSION} was installed into the ${peer} profile. Restart the ${peer} app once so it starts its bridge heartbeat.` : `${SELF_PACKAGE}@${APP_VERSION} is already present in the ${peer} profile. If ${peer} is still offline, restart that app once.`,
+    };
   }
 
   async listLocalBundles() {
@@ -335,6 +417,8 @@ export class ProfileBridgeService {
       coordinator,
       jobs,
       autoWorker: this.autoWorker,
+      autoBootstrap: this.autoBootstrap,
+      bootstrap: this.bootstrapResult,
       lastError: this.lastError ? errorInfo(this.lastError) : null,
     };
   }
@@ -914,6 +998,7 @@ export class ProfileBridgeService {
     try {
       await this.init();
       await this.publishState();
+      if (this.autoBootstrap) await this.maybeAutoBootstrap();
       await this.processPendingJobs();
       await this.settleOwnCoordinators();
       if (this.autoWorker) await this.autoTick();
@@ -923,6 +1008,18 @@ export class ProfileBridgeService {
       try { this.logger?.warn?.('[dsh-profile-bridge] tick failed:', error?.message ?? error); } catch { /* ignore */ }
     } finally {
       this.tickBusy = false;
+    }
+  }
+
+  async maybeAutoBootstrap() {
+    const remote = await this.readRemoteState().catch(() => null);
+    if (this.isOnline(remote)) return;
+    if (this.clock() - this.lastBootstrapAttempt < this.bootstrapEveryMs) return;
+    this.lastBootstrapAttempt = this.clock();
+    try {
+      this.bootstrapResult = await this.bootstrapPeer();
+    } catch (error) {
+      this.bootstrapResult = { ok: false, peerProfile: this.peerProfile, error: errorInfo(error) };
     }
   }
 

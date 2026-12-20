@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ProfileBridgeService, BridgeError, APP_VERSION } from '../src/service.js';
+import { ProfileBridgeService, BridgeError, APP_VERSION, detectProfileDir } from '../src/service.js';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -306,4 +306,32 @@ test('auto sync only applies explicitly shared packages and ignores removals', a
   assert.equal(f.webManager.bundles.has('desktop-b'), false);
   // Removal of the baseline-tracked shared-a is never auto-applied to Web.
   assert.equal(f.webManager.bundles.has('shared-a'), true);
+});
+
+test('desktop argv is recognized as the desktop profile even without DSH_PROFILE env', () => {
+  const detected = detectProfileDir(['DeepSeek Harness.exe', '--expose-internals', 'host/index.js', 'app.asar/dsh', 'C:\\Users\\demo\\.dsh\\profiles\\desktop', 'runtime']);
+  assert.deepEqual(detected, { profileName: 'desktop', profileDir: 'C:\\Users\\demo\\.dsh\\profiles\\desktop' });
+  assert.equal(detectProfileDir(['node', 'bin.js', 'web']), null);
+  const service = new ProfileBridgeService({ manager: new FakeManager(), argv: ['exe', 'host', 'dsh', 'C:\\Users\\demo\\.dsh\\profiles\\desktop'], homeDir: 'C:\\Users\\demo\\.dsh', workerEnabled: false, autoWorker: false });
+  assert.equal(service.profileName, 'desktop');
+  assert.equal(service.peerProfile, 'web');
+});
+
+test('bootstrapPeer installs the bridge into the other profile once and is idempotent', async (t) => {
+  const f = await fixture(t);
+  const result = await f.web.bootstrapPeer();
+  assert.equal(result.ok, true);
+  assert.equal(result.peerProfile, 'desktop');
+  assert.equal(result.changed, true);
+  assert.equal(result.materialized, true);
+  const manifest = JSON.parse(await readFile(join(f.desktopDir, 'package.json'), 'utf8'));
+  assert.equal(manifest.dependencies['dsh-profile-bridge'], APP_VERSION);
+  assert.ok(manifest.dsh.profile.bundles.includes('dsh-profile-bridge'));
+  assert.ok(await readFile(join(f.desktopDir, 'node_modules', 'dsh-profile-bridge', 'package.json'), 'utf8'));
+  const second = await f.web.bootstrapPeer();
+  assert.equal(second.changed, false);
+  assert.equal(second.materialized, false);
+  assert.equal(second.alreadyInstalled, true);
+  const doctor = await f.web.doctor();
+  assert.ok(doctor.checks.some((c) => c.id === 'local-inventory'));
 });
