@@ -459,8 +459,13 @@ export class ProfileBridgeService {
       baselineHash,
       fingerprint,
     };
-    await atomicWriteJson(this.file('plans', `${planId}.json`), stored);
-    await atomicWriteJson(this.file('plans', `latest-${this.profileName}.json`), stored);
+    // Background auto-sync polls frequently. Persist a plan only when it is
+    // actionable (or when a user explicitly requested a preview), otherwise an
+    // idle auto-sync loop would create a new plan file on every tick.
+    if (!auto || stored.items.length > 0) {
+      await atomicWriteJson(this.file('plans', `${planId}.json`), stored);
+      await atomicWriteJson(this.file('plans', `latest-${this.profileName}.json`), stored);
+    }
     return stored;
   }
 
