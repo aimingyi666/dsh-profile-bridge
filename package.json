@@ -1,0 +1,65 @@
+{
+  "name": "dsh-profile-bridge",
+  "version": "0.1.0",
+  "description": "Bidirectional plugin sync between the official DSH Web and Desktop profiles, with preview, durable jobs, conflict protection, backups and rollback.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./core": "./src/core.js",
+    "./service": "./src/service.js"
+  },
+  "bin": {
+    "dsh-profile-bridge": "./bin/dsh-profile-bridge.mjs"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "bin",
+    "src",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check index.js && node --check client.js && node --check src/core.js && node --check src/service.js && node --test test/*.test.mjs",
+    "prepack": "npm run check"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "profile",
+    "sync",
+    "web",
+    "desktop"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "icon": "./icon.svg"
+}

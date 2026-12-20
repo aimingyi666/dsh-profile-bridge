@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Profile bridge",
+    "description": "Bidirectional plugin sync between the Web and Desktop DSH profiles, with preview, conflicts, durable offline jobs, backups and rollback.",
+    "detail": "docs/DETAIL.md"
+  }
+}
